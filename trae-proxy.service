@@ -1,0 +1,17 @@
+[Unit]
+Description=trae-proxy (OpenAI-compatible endpoint over Trae models)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Projects/trae-proxy
+ExecStart=%h/Projects/trae-proxy/target/release/trae-proxy
+Environment=PORT=8793
+Environment=HOST=127.0.0.1
+# Environment=OPENAI_COMPAT_KEY=pick-a-secret
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
