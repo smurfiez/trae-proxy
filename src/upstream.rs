@@ -357,6 +357,29 @@ async fn fetch_function_catalog(
     }
 }
 
+pub const AUTO_MODEL_ID: &str = "auto";
+
+/// Synthetic catalog entry for the heuristic Auto router (see route_auto).
+/// The IDE's own Auto (empty selection → gateway `doubao-for-auto`) is not
+/// callable directly — its backend fails ModelLoading on direct calls — so
+/// the proxy replicates the picker entry with local routing rules instead.
+fn auto_model(peers: &[ModelInfo]) -> ModelInfo {
+    ModelInfo {
+        id: AUTO_MODEL_ID.to_string(),
+        name: "Auto".to_string(),
+        model_name: String::new(), // routing replaces this before any upstream call
+        function: "chat_v3".to_string(),
+        config_source: 1,
+        context: peers.iter().map(|m| m.context).max().unwrap_or(128_000),
+        output: peers.iter().map(|m| m.output).max().unwrap_or(8_192),
+        tools: true,
+        images: peers.iter().any(|m| m.images),
+        credits: None,
+        free: false,
+        efforts: Vec::new(),
+    }
+}
+
 fn fallback_model() -> ModelInfo {
     ModelInfo {
         id: "glm-5.3-flash".to_string(),
@@ -391,13 +414,18 @@ pub async fn fetch_catalog(
                 by_id.insert(m.id.clone(), m);
             }
             let models: Vec<ModelInfo> = by_id.into_values().collect();
-            return (core.to_string(), disambiguate_names(models));
+            let mut models = disambiguate_names(models);
+            let auto = auto_model(&models);
+            models.insert(0, auto);
+            return (core.to_string(), models);
         }
         eprintln!("[warn] catalog empty from {core}, trying next host");
     }
     let core = cores.first().copied().unwrap_or("https://trae-api-cn.mchost.guru");
     eprintln!("[warn] catalog unavailable, falling back to glm-5.3-flash only");
-    (core.to_string(), vec![fallback_model()])
+    let fb = fallback_model();
+    let auto = auto_model(std::slice::from_ref(&fb));
+    (core.to_string(), vec![auto, fb])
 }
 
 pub async fn send_chat(
@@ -417,6 +445,93 @@ pub async fn send_chat(
     )
     .json(body);
     req.send().await
+}
+
+fn request_has_images(client: &Value) -> bool {
+    fn content_has_images(c: &Value) -> bool {
+        match c {
+            Value::Array(parts) => parts.iter().any(|p| {
+                matches!(
+                    p.get("type").and_then(|v| v.as_str()),
+                    Some("image_url") | Some("input_image") | Some("image")
+                )
+            }),
+            _ => false,
+        }
+    }
+    client
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .map(|msgs| msgs.iter().any(|m| content_has_images(m.get("content").unwrap_or(&Value::Null))))
+        .unwrap_or(false)
+}
+
+fn request_text_chars(client: &Value) -> usize {
+    fn count(c: &Value) -> usize {
+        match c {
+            Value::String(s) => s.chars().count(),
+            Value::Array(parts) => parts
+                .iter()
+                .map(|p| match p {
+                    Value::String(s) => s.chars().count(),
+                    _ => p.get("text").and_then(|v| v.as_str()).map(|s| s.chars().count()).unwrap_or(0),
+                })
+                .sum(),
+            _ => 0,
+        }
+    }
+    client
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .map(|msgs| msgs.iter().map(|m| count(m.get("content").unwrap_or(&Value::Null))).sum())
+        .unwrap_or(0)
+}
+
+/// Heuristic Auto routing: pick a concrete catalog model for a request
+/// sent to the virtual `auto` model. Rules (first match wins):
+/// images → multimodal coding model; tools (agent use) → Trae's own
+/// default model; very long input → largest context window; otherwise a
+/// fast chat model. Preference lists degrade gracefully when a named
+/// model is absent from a region's catalog.
+pub fn route_auto(catalog: &[ModelInfo], client: &Value) -> Option<ModelInfo> {
+    let concrete: Vec<&ModelInfo> = catalog.iter().filter(|m| m.id != AUTO_MODEL_ID).collect();
+    let pick_named = |ids: &[&str]| -> Option<ModelInfo> {
+        ids.iter()
+            .find_map(|id| concrete.iter().find(|m| m.id == *id).map(|m| (*m).clone()))
+    };
+    if request_has_images(client) {
+        if let Some(m) = pick_named(&["Doubao-Seed-Code", "glm-5.3-flash", "deepseek-v4.1-flash"]) {
+            return Some(m);
+        }
+        if let Some(m) = concrete.iter().find(|m| m.images && m.tools) {
+            return Some((*m).clone());
+        }
+        if let Some(m) = concrete.iter().find(|m| m.images) {
+            return Some((*m).clone());
+        }
+    }
+    let has_tools = client
+        .get("tools")
+        .and_then(|v| v.as_array())
+        .map(|t| !t.is_empty())
+        .unwrap_or(false);
+    if has_tools {
+        if let Some(m) = pick_named(&["Doubao-Seed-Code", "kimi-k3-auto", "glm-5.3-flash"]) {
+            return Some(m);
+        }
+        if let Some(m) = concrete.iter().find(|m| m.tools) {
+            return Some((*m).clone());
+        }
+    }
+    if request_text_chars(client) > 100_000 {
+        if let Some(m) = concrete.iter().max_by_key(|m| m.context) {
+            return Some((*m).clone());
+        }
+    }
+    if let Some(m) = pick_named(&["glm-5.3-flash", "deepseek-v4.1-flash", "Doubao-Seed-2.1-Turbo"]) {
+        return Some(m);
+    }
+    concrete.first().map(|m| (*m).clone())
 }
 
 /// Entitlement usage probe for GET /v1/quota (full IDE header set; the pay

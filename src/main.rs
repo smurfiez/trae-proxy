@@ -277,7 +277,7 @@ async fn chat(State(state): State<AppState>, headers: HeaderMap, body: Json<Valu
     } else {
         wanted_id
     };
-    let Some(model) = state.catalog.iter().find(|m| m.id == wanted_id).cloned() else {
+    let Some(mut model) = state.catalog.iter().find(|m| m.id == wanted_id).cloned() else {
         return err_response(
             StatusCode::BAD_REQUEST,
             format!(
@@ -287,6 +287,18 @@ async fn chat(State(state): State<AppState>, headers: HeaderMap, body: Json<Valu
             ),
         );
     };
+
+    if model.id == upstream::AUTO_MODEL_ID {
+        match upstream::route_auto(&state.catalog, &body.0) {
+            Some(picked) => {
+                log_line(&state, &format!("auto routed to {}", picked.id));
+                model = picked;
+            }
+            None => {
+                return err_response(StatusCode::BAD_GATEWAY, "auto router: no concrete model available");
+            }
+        }
+    }
 
     let _permit = match state.sem.try_acquire() {
         Ok(p) => p,
