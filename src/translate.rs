@@ -154,24 +154,48 @@ fn normalize_tool_choice(tc: Option<&Value>) -> Option<String> {
     }
 }
 
-pub fn build_upstream_body(client: &Value, model: &ModelInfo, session_id: &str) -> Value {
+pub fn build_upstream_body(
+    client: &Value,
+    model: &ModelInfo,
+    function_scope: &str,
+    session_id: &str,
+) -> Value {
     let messages: Vec<Value> = client
         .get("messages")
         .and_then(|v| v.as_array())
         .map(|a| a.iter().map(convert_message).collect())
         .unwrap_or_default();
-    // v2 raw-chat body (TraeCode IDE contract): the function scope travels
-    // in the X-Ide-Function header (see upstream::send_chat), and the same
-    // id binds conversation_id + session_id.
-    let mut body = json!({
-        "messages": messages,
-        "stream": true,
-        "config_name": model.id,
-        "model_name": model.model_name,
-        "config_source": model.config_source,
-        "conversation_id": session_id,
-        "session_id": session_id,
-    });
+    // Concrete models: v2 raw-chat body (TraeCode IDE contract) — function
+    // scope travels in the X-Ide-Function header, and the same id binds
+    // conversation_id + session_id.
+    // Auto: llm_utils_chat lane with empty config fields +
+    // model_selection_strategy:"auto" — the gateway resolves the model
+    // server-side, exactly as the IDE harness sends it.
+    let mut body = if model.utils_auto {
+        json!({
+            "messages": messages,
+            "function": function_scope,
+            "stream": true,
+            "config_name": "",
+            "model": "",
+            "model_name": "",
+            "config_source": 1,
+            "is_custom_model": false,
+            "provider": "",
+            "session_id": session_id,
+            "model_selection_strategy": "auto",
+        })
+    } else {
+        json!({
+            "messages": messages,
+            "stream": true,
+            "config_name": model.id,
+            "model_name": model.model_name,
+            "config_source": model.config_source,
+            "conversation_id": session_id,
+            "session_id": session_id,
+        })
+    };
     if let Some(tools) = client.get("tools").and_then(|v| v.as_array()) {
         let converted: Vec<Value> = tools
             .iter()
@@ -204,9 +228,13 @@ pub fn build_upstream_body(client: &Value, model: &ModelInfo, session_id: &str) 
     if let Some(choice) = normalize_tool_choice(client.get("tool_choice")) {
         body["tool_choice"] = json!(choice);
     }
-    if let Some(eff) = client.get("reasoning_effort").and_then(|v| v.as_str()) {
-        if let Some(mapped) = map_effort(eff, &model.efforts) {
-            body["reasoning_effort"] = json!(mapped);
+    // Auto resolves its model (and effort support) server-side; sending an
+    // effort for a gateway-picked model risks a 4001, so skip it there.
+    if !model.utils_auto {
+        if let Some(eff) = client.get("reasoning_effort").and_then(|v| v.as_str()) {
+            if let Some(mapped) = map_effort(eff, &model.efforts) {
+                body["reasoning_effort"] = json!(mapped);
+            }
         }
     }
     body
@@ -438,6 +466,13 @@ impl Translator {
         let finish = self.finish_reason.clone().unwrap_or_else(|| {
             if self.tools.is_empty() { "stop".to_string() } else { "tool_calls".to_string() }
         });
+        // Some lanes (llm_utils_chat) report "stop" even when tool calls were
+        // emitted; OpenAI semantics want "tool_calls" whenever they are.
+        let finish = if !self.tools.is_empty() && finish == "stop" {
+            "tool_calls".to_string()
+        } else {
+            finish
+        };
         out.push_str(&self.chunk(json!({}), Some(&finish)));
         if self.include_usage {
             if let Some(u) = &self.usage {
@@ -523,9 +558,12 @@ pub fn collect_completion(text: &str) -> Value {
     if has_tools {
         msg["tool_calls"] = Value::Array(tcs);
     }
-    let finish_reason = finish.unwrap_or_else(|| {
+    let mut finish_reason = finish.unwrap_or_else(|| {
         if has_tools { "tool_calls".to_string() } else { "stop".to_string() }
     });
+    if has_tools && finish_reason == "stop" {
+        finish_reason = "tool_calls".to_string();
+    }
     let mut top = json!({
         "id": if id.is_empty() { format!("chatcmpl-{}", uuid::Uuid::new_v4().simple()) } else { id },
         "object": "chat.completion",

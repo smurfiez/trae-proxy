@@ -277,7 +277,7 @@ async fn chat(State(state): State<AppState>, headers: HeaderMap, body: Json<Valu
     } else {
         wanted_id
     };
-    let Some(mut model) = state.catalog.iter().find(|m| m.id == wanted_id).cloned() else {
+    let Some(model) = state.catalog.iter().find(|m| m.id == wanted_id).cloned() else {
         return err_response(
             StatusCode::BAD_REQUEST,
             format!(
@@ -288,17 +288,14 @@ async fn chat(State(state): State<AppState>, headers: HeaderMap, body: Json<Valu
         );
     };
 
-    if model.id == upstream::AUTO_MODEL_ID {
-        match upstream::route_auto(&state.catalog, &body.0) {
-            Some(picked) => {
-                log_line(&state, &format!("auto routed to {}", picked.id));
-                model = picked;
-            }
-            None => {
-                return err_response(StatusCode::BAD_GATEWAY, "auto router: no concrete model available");
-            }
-        }
-    }
+    // Auto lane scope mirrors IDE surfaces: agent (tools present) →
+    // solo_agent, plain chat → chat_v3. The gateway resolves the actual
+    // model server-side either way.
+    let function_scope: String = if model.utils_auto {
+        if tool_count > 0 { "solo_agent" } else { "chat_v3" }.to_string()
+    } else {
+        model.function.clone()
+    };
 
     let _permit = match state.sem.try_acquire() {
         Ok(p) => p,
@@ -320,16 +317,16 @@ async fn chat(State(state): State<AppState>, headers: HeaderMap, body: Json<Valu
         .map(|s| s.to_string())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let req_id = uuid::Uuid::new_v4().to_string();
-    let upstream_body = translate::build_upstream_body(&body.0, &model, &session_id);
+    let upstream_body = translate::build_upstream_body(&body.0, &model, &function_scope, &session_id);
 
-    let mut res = upstream::send_chat(&state.http, &state.core, &sess, &upstream_body, &model.function, &req_id).await;
+    let mut res = upstream::send_chat(&state.http, &state.core, &sess, &upstream_body, &function_scope, model.utils_auto, &req_id).await;
     if let Ok(up) = &res {
         if up.status() == StatusCode::UNAUTHORIZED {
             if let Some(s2) = token::refresh(&state.http, &state.region).await {
                 if s2.access_token != sess.access_token {
                     log_line(&state, "upstream 401: refreshed Trae token, retrying once");
                     sess = s2;
-                    res = upstream::send_chat(&state.http, &state.core, &sess, &upstream_body, &model.function, &req_id).await;
+                    res = upstream::send_chat(&state.http, &state.core, &sess, &upstream_body, &function_scope, model.utils_auto, &req_id).await;
                 }
             }
         }

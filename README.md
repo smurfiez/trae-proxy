@@ -197,15 +197,18 @@ trae-api-cn.mchost.guru / core-normal.traeapi.us  ←  your Trae account & credi
   “(Auto)” suffix, e.g. `kimi-k3-auto` → “Kimi-K3 (Auto)”, and route to
   the matching model server-side. Duplicate display names are suffixed
   with their credit price so pairs stay tellable apart.
-- **Auto (virtual model)** — Trae's IDE picker has an Auto entry backed by
-  the gateway config `doubao-for-auto`, which is not callable directly
-  (its backend fails to load outside the IDE's agent-harness session), so
-  the proxy replicates the entry with a local heuristic router. Rules,
-  first match wins: request contains images → `Doubao-Seed-Code`;
-  request carries tools (agent use) → `Doubao-Seed-Code` (also Trae's own
-  catalog default); input over ~100k characters → largest-context model;
-  otherwise → `glm-5.3-flash`. Every routing decision is logged
-  (`auto routed to …`).
+- **Auto (virtual model)** — Trae's IDE picker Auto entry stores an empty
+  model id with mode=Auto; on send, the IDE sends
+  `model_selection_strategy:"auto"` with empty model fields and the
+  gateway resolves the actual model server-side. The proxy replicates
+  that exact lane: `auto` requests go to `llm_utils_chat` with empty
+  `config_name`/`model`/`model_name` and `model_selection_strategy:"auto"`
+  (`solo_agent` scope when the request carries tools, `chat_v3` otherwise
+  — mirroring IDE surfaces). This is the same call the IDE's native
+  harness makes. (The named gateway config behind IDE Auto,
+  `doubao-for-auto`, is *not* callable directly — it fails with
+  ModelLoading on both chat endpoints from outside the harness — which is
+  why the empty-config lane matters.)
 - Tool calling works — OpenAI `tools`/`tool_choice` are translated to the
   upstream wire shape (parameters as a JSON *string*, tool_choice as a
   string), and upstream tool-call fragments are accumulated into proper
