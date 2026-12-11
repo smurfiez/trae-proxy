@@ -184,7 +184,16 @@ const EXCLUDED_PREFIXES: [&str; 6] = [
 
 fn entry_to_model(e: &Value, function: &str) -> Option<ModelInfo> {
     let config_name = e.get("config_name")?.as_str()?.to_string();
-    if e.get("is_invisible_to_user") == Some(&json!(true)) {
+    // Auto-router configs: hidden from the IDE picker (is_invisible_to_user)
+    // but callable. The solo_agent ones route fine (verified live); the
+    // chat_v3 ones do not (doubao-for-auto's backend fails ModelLoading on
+    // both scopes — excluded explicitly).
+    let is_auto = config_name.ends_with("-auto");
+    let solo_auto = is_auto && function == "solo_agent" && config_name != "doubao-for-auto";
+    if config_name == "doubao-for-auto" {
+        return None;
+    }
+    if e.get("is_invisible_to_user") == Some(&json!(true)) && !solo_auto {
         return None;
     }
     if e.get("config_switch") == Some(&json!(false)) {
@@ -192,14 +201,22 @@ fn entry_to_model(e: &Value, function: &str) -> Option<ModelInfo> {
     }
     let dc = e.get("display_config").cloned().unwrap_or(Value::Null);
     let display_name = dc.get("display_name").and_then(|v| v.as_str()).unwrap_or("");
-    // Internal/placeholder entries: no display name, advisor/auto variants.
-    if display_name.is_empty()
+    // Internal/placeholder entries: no display name, advisor variants.
+    if (display_name.is_empty() && !solo_auto)
         || config_name.contains("_advisor")
-        || config_name.ends_with("-auto")
         || EXCLUDED_PREFIXES.iter().any(|p| config_name.starts_with(p))
     {
         return None;
     }
+    let name = if solo_auto {
+        if display_name.is_empty() {
+            format!("Auto ({config_name})")
+        } else {
+            format!("{display_name} (Auto)")
+        }
+    } else {
+        display_name.to_string()
+    };
     // Usage field (when present) is the reliable chat-capability marker.
     if let Some(u) = e.get("usage").and_then(|v| v.as_str()) {
         if u != "chat_completion" {
@@ -244,7 +261,7 @@ fn entry_to_model(e: &Value, function: &str) -> Option<ModelInfo> {
     let images = dc.get("multimodal") == Some(&json!(true));
     Some(ModelInfo {
         id: config_name,
-        name: display_name.to_string(),
+        name,
         model_name,
         function: function.to_string(),
         config_source: e.get("config_source").and_then(|v| v.as_i64()).unwrap_or(1),

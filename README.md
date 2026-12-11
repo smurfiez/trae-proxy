@@ -191,8 +191,11 @@ trae-api-cn.mchost.guru / core-normal.traeapi.us  ←  your Trae account & credi
   `get_detail_param` at startup — `chat_v3` + `solo_agent` function
   scopes merged; restart to refresh), with context/output limits,
   tool/image flags, per-model `credits` and a `free` flag. Internal
-  utility models (summary/title/fast-apply/…), invisible entries and
-  `-auto` routers are filtered out. Duplicate display names are suffixed
+  utility models (summary/title/fast-apply/…) and invisible entries are
+  filtered out — except the **Auto routers**: the `solo_agent`
+  `*-auto` configs (hidden in Trae's own picker) are listed with an
+  “(Auto)” suffix, e.g. `kimi-k3-auto` → “Kimi-K3 (Auto)”, and route to
+  the matching model server-side. Duplicate display names are suffixed
   with their credit price so pairs stay tellable apart.
 - Tool calling works — OpenAI `tools`/`tool_choice` are translated to the
   upstream wire shape (parameters as a JSON *string*, tool_choice as a
